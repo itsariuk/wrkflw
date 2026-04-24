@@ -1270,8 +1270,25 @@ impl DockerRuntime {
 
         while let Some(result) = stream.next().await {
             match result {
-                Ok(_) => {
-                    // For verbose output, we could log the build progress here
+                Ok(info) => {
+                    if let Some(line) = info.stream.as_deref() {
+                        let trimmed = line.trim_end_matches('\n');
+                        if !trimmed.is_empty() {
+                            wrkflw_logging::debug(&format!("docker build: {}", trimmed));
+                        }
+                    }
+                    if let Some(status) = info.status.as_deref() {
+                        if !status.is_empty() {
+                            wrkflw_logging::debug(&format!("docker build: {}", status));
+                        }
+                    }
+                }
+                // bollard's Display for DockerStreamError drops the inner
+                // payload and prints a bare "Docker stream error". Pull the
+                // actual message out so callers see *why* the build failed
+                // (e.g., PEP 668, missing apt package, network timeout).
+                Err(bollard::errors::Error::DockerStreamError { error }) => {
+                    return Err(ContainerError::ImageBuild(error.trim().to_string()));
                 }
                 Err(e) => {
                     return Err(ContainerError::ImageBuild(e.to_string()));

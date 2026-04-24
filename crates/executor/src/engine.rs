@@ -3137,6 +3137,13 @@ async fn execute_step(ctx: StepExecutionContext<'_>) -> Result<StepResult, Execu
             // Copy the project files to the workspace
             copy_directory_contents(&current_dir, ctx.working_dir)?;
 
+            // Repoint `origin` at the workspace's own `.git` (via the
+            // container mount path) so `git fetch` stays offline — no
+            // ssh, no https, no network auth. Failures downgrade to a
+            // warning; the copied `.git` alone is still usable for local
+            // inspection.
+            localize_git_origin(ctx.working_dir, &current_dir);
+
             // Add info for logs
             let output = if ctx.verbose {
                 let mut detailed_output =
@@ -3877,11 +3884,10 @@ fn create_gitignore_matcher(
         builder.add(&gitignore_path);
     }
 
-    // Add some common ignore patterns as fallback
+    // Add some common ignore patterns as fallback. `.git/` is intentionally
+    // NOT in this list — steps that shell out to git (emulated checkout,
+    // `git fetch`, `git log`, base-ref diffs) need the metadata to work.
     builder.add_line(None, "target/").map_err(|e| {
-        ExecutionError::Execution(format!("Failed to add default ignore pattern: {}", e))
-    })?;
-    builder.add_line(None, ".git/").map_err(|e| {
         ExecutionError::Execution(format!("Failed to add default ignore pattern: {}", e))
     })?;
 
@@ -3896,6 +3902,90 @@ fn create_gitignore_matcher(
 
 fn copy_directory_contents(from: &Path, to: &Path) -> Result<(), ExecutionError> {
     copy_directory_contents_with_gitignore(from, to, None)
+}
+
+/// After the workspace's `.git/` has been copied, rewrite `remote.origin.url`
+/// so `git fetch origin <ref>` inside the container resolves offline — no
+/// ssh, no https, no network.
+///
+/// Two steps:
+///  1. Synthesize `refs/heads/<X>` for every `refs/remotes/origin/<X>` that
+///     doesn't already have a local counterpart. Real CI's remote side
+///     exposes `refs/heads/*`, so a fetch asking for branch `main` looks
+///     for `refs/heads/main`. A typical user repo only tracks those via
+///     `refs/remotes/origin/*`, so we promote them.
+///  2. Point `remote.origin.url` at `file:///github/workspace/.git` — the
+///     container mount of the workspace itself. Git's `file://` transport
+///     serves refs from that directory, turning the copy into its own
+///     offline remote.
+///
+/// Best-effort: failures downgrade to warnings and leave the original
+/// remote URL untouched.
+fn localize_git_origin(workspace: &Path, host_repo: &Path) {
+    let workspace_git = workspace.join(".git");
+    let config_path = workspace_git.join("config");
+    if !config_path.exists() {
+        return;
+    }
+    if !host_repo.join(".git").exists() {
+        return;
+    }
+
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&workspace_git)
+        .args(["for-each-ref", "--format=%(refname)", "refs/remotes/origin/"])
+        .output()
+    {
+        if out.status.success() {
+            for remote_ref in String::from_utf8_lossy(&out.stdout).lines() {
+                let Some(branch) = remote_ref.strip_prefix("refs/remotes/origin/") else {
+                    continue;
+                };
+                if branch == "HEAD" || branch.is_empty() {
+                    continue;
+                }
+                let local_ref = format!("refs/heads/{}", branch);
+                let exists = std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&workspace_git)
+                    .args(["show-ref", "--verify", "--quiet", &local_ref])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if exists {
+                    continue;
+                }
+                let _ = std::process::Command::new("git")
+                    .arg("--git-dir")
+                    .arg(&workspace_git)
+                    .args(["update-ref", &local_ref, remote_ref])
+                    .output();
+            }
+        }
+    }
+
+    let container_url = "file:///github/workspace/.git";
+    match std::process::Command::new("git")
+        .arg("config")
+        .arg("--file")
+        .arg(&config_path)
+        .arg("remote.origin.url")
+        .arg(container_url)
+        .status()
+    {
+        Ok(status) if status.success() => {
+            wrkflw_logging::debug(&format!(
+                "rewrote remote.origin.url to {}",
+                container_url
+            ));
+        }
+        _ => {
+            wrkflw_logging::warning(
+                "failed to rewrite remote.origin.url; container `git fetch` may hit the network",
+            );
+        }
+    }
 }
 
 fn copy_directory_contents_with_gitignore(
@@ -3960,6 +4050,7 @@ fn copy_directory_contents_with_gitignore(
 
         // Skip most hidden files but allow important ones
         if file_name.starts_with(".")
+            && file_name != ".git"
             && file_name != ".gitignore"
             && file_name != ".github"
             && !file_name.starts_with(".env")
