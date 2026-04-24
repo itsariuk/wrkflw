@@ -3874,11 +3874,10 @@ fn create_gitignore_matcher(
         builder.add(&gitignore_path);
     }
 
-    // Add some common ignore patterns as fallback
+    // Add some common ignore patterns as fallback. `.git/` is intentionally
+    // NOT in this list — steps that shell out to git (emulated checkout,
+    // `git fetch`, `git log`, base-ref diffs) need the metadata to work.
     builder.add_line(None, "target/").map_err(|e| {
-        ExecutionError::Execution(format!("Failed to add default ignore pattern: {}", e))
-    })?;
-    builder.add_line(None, ".git/").map_err(|e| {
         ExecutionError::Execution(format!("Failed to add default ignore pattern: {}", e))
     })?;
 
@@ -3957,6 +3956,7 @@ fn copy_directory_contents_with_gitignore(
 
         // Skip most hidden files but allow important ones
         if file_name.starts_with(".")
+            && file_name != ".git"
             && file_name != ".gitignore"
             && file_name != ".github"
             && !file_name.starts_with(".env")
