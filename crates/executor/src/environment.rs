@@ -103,9 +103,26 @@ pub fn create_github_context(
     env.insert("GITHUB_REF_NAME".to_string(), get_ref_name(&full_ref));
     env.insert("GITHUB_REF_TYPE".to_string(), get_ref_type(&full_ref));
 
-    // PR-related variables (empty for local runs)
-    env.insert("GITHUB_HEAD_REF".to_string(), String::new());
-    env.insert("GITHUB_BASE_REF".to_string(), String::new());
+    // PR-related variables. On real GitHub Actions these are only populated
+    // for `pull_request`-triggered runs. Locally we infer them from git so
+    // workflows that call `git fetch origin "$GITHUB_BASE_REF"` or diff
+    // against the base don't silently get an empty ref.
+    let event = env.get("GITHUB_EVENT_NAME").cloned().unwrap_or_default();
+    let (head_ref, base_ref) = if event == "pull_request" || event == "pull_request_target" {
+        let head = std::env::var("GITHUB_HEAD_REF")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(get_current_branch);
+        let base = std::env::var("GITHUB_BASE_REF")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(get_default_branch);
+        (head, base)
+    } else {
+        (String::new(), String::new())
+    };
+    env.insert("GITHUB_HEAD_REF".to_string(), head_ref);
+    env.insert("GITHUB_BASE_REF".to_string(), base_ref);
 
     // Actor-related variables
     let actor = get_actor();
@@ -277,6 +294,38 @@ fn get_current_ref() -> String {
     }
 
     "refs/heads/main".to_string()
+}
+
+fn get_current_branch() -> String {
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            return String::from_utf8_lossy(&output.stdout).trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// Ask git for the default branch on `origin` (e.g. "main" or "master").
+///
+/// Requires `origin/HEAD` to be set — a fresh clone usually has it, but
+/// `git remote add` does not, so `git remote set-head origin -a` is needed
+/// in those cases. Falls back to `main` when unavailable.
+fn get_default_branch() -> String {
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .output()
+    {
+        if output.status.success() {
+            let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if let Some(branch) = raw.strip_prefix("origin/") {
+                return branch.to_string();
+            }
+        }
+    }
+    "main".to_string()
 }
 
 fn get_runner_os() -> String {
